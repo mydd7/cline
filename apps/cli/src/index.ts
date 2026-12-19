@@ -22,6 +22,7 @@ import {
 import { registerClineClientIdentity } from "./utils/cline-client-identity";
 import { resolveCliLaunchSpec } from "./utils/internal-launch";
 import { writeErr } from "./utils/output";
+import { PROCESS_DISPOSE_TIMEOUT_MS, settleWithin } from "./utils/shutdown";
 
 // Initialize VCR before any HTTP requests are made.
 // Set CLINE_VCR=record|playback and CLINE_VCR_CASSETTE=<path> to enable.
@@ -86,6 +87,20 @@ if (!isMainThread) {
 	};
 	process.on("SIGINT", forwardSignalToRuntime);
 	process.on("SIGTERM", forwardSignalToRuntime);
+	// A dispose that never settles (a telemetry transport or hub socket that
+	// stopped answering) must not keep the process alive forever: the run is
+	// already over and piped stdout is only flushed on exit.
+	const disposeWithinDeadline = async () => {
+		if (await settleWithin(disposeAll(), PROCESS_DISPOSE_TIMEOUT_MS)) {
+			return;
+		}
+		logCliProcessError(
+			"disposeAll",
+			new Error(
+				`Teardown did not finish within ${PROCESS_DISPOSE_TIMEOUT_MS}ms; exiting with pending disposables`,
+			),
+		);
+	};
 	const handleFatalProcessError = (kind: string, error: unknown) => {
 		if (handlingFatalProcessError) {
 			process.exit(1);
@@ -97,7 +112,7 @@ if (!isMainThread) {
 		);
 		cleanupActiveRuntime();
 		abortActiveRuntime();
-		void disposeAll().finally(() => {
+		void disposeWithinDeadline().finally(() => {
 			process.exit(1);
 		});
 	};
@@ -126,7 +141,7 @@ if (!isMainThread) {
 			abortActiveRuntime();
 			exitCode = 1;
 		} finally {
-			await disposeAll();
+			await disposeWithinDeadline();
 		}
 		// The explicit process.exit below means beforeExit never fires, so a
 		// startup-recorded auto-update must be applied here, after all runtime
